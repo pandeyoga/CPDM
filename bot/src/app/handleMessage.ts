@@ -160,15 +160,17 @@ function waktuLayarAkhir(r: Riwayat): Date {
 
 /**
  * Caption tanpa satu host: simpan tertunda (ditanya=false), unduh segera (URL media WAHA kedaluwarsa), lalu
- * tanya. ditanya=true hanya setelah pertanyaan terkirim dan terlacak; selain itu retryPending bertanya lagi.
+ * PERIKSA dulu isinya: grup juga dipakai untuk foto lain (produk, stok, obrolan), jadi hanya layar data live yang
+ * ditanya "siapa". Bukan layar live → diabaikan diam-diam; layar live tak terbaca → minta kirim ulang.
+ * Pemeriksaan gagal (layanan baca gangguan, unduhan gagal) → tetap ditanya seperti dulu supaya laporan tidak hilang.
+ * Hasil bacaan disimpan (kv ekstrak:<id>) sehingga setelah dijawab gambar tidak dibaca ulang.
+ * ditanya=true hanya setelah pertanyaan terkirim dan terlacak; selain itu retryPending bertanya lagi.
  */
 async function tanyaSiapa(g: Gambar, deps: HandleDeps): Promise<void> {
   const { db } = deps;
   g = { ...g, ditanya: false };
   simpanKonteks(db, g);
   db.pendingCaption.put(g.messageId, g.mediaUrl, g.caption);
-  lacak(db, "siapa", g.messageId, g.messageId); // balasan nama host ke gambarnya sendiri juga menjawab
-  db.logProblem(g.messageId, null, toJakartaDate(new Date(g.receivedAt)), "caption");
   if (!adaBerkas(g)) {
     try {
       g = await unduh(g, deps);
@@ -177,6 +179,10 @@ async function tanyaSiapa(g: Gambar, deps: HandleDeps): Promise<void> {
       console.error(`handleMessage: unduh gambar ${g.messageId} gagal, dicoba lagi setelah nama host dijawab: ${pesanError(e)}`);
     }
   }
+  const jenis = adaBerkas(g) ? await pilahTanpaNama(g, deps) : "tanya";
+  if (jenis !== "tanya") return lepasTanpaNama(g, jenis, deps);
+  lacak(db, "siapa", g.messageId, g.messageId); // balasan nama host ke gambarnya sendiri juga menjawab
+  db.logProblem(g.messageId, null, toJakartaDate(new Date(g.receivedAt)), "caption");
   const id = await kirim(deps, msgSiapa(), g.messageId);
   if (id) {
     lacak(db, "siapa", id, g.messageId);
@@ -184,6 +190,35 @@ async function tanyaSiapa(g: Gambar, deps: HandleDeps): Promise<void> {
   } else {
     console.error(`handleMessage: gambar ${g.messageId} tetap menunggu nama host; pertanyaan diulang saat proses ulang`);
   }
+}
+
+const kvEkstrak = (messageId: string): string => `ekstrak:${messageId}`;
+
+/** Gambar tanpa nama host: "tanya" (layar data live terbaca), "ulang" (layar live tak terbaca), "abaikan" (lainnya). */
+async function pilahTanpaNama(g: Gambar, deps: HandleDeps): Promise<"tanya" | "ulang" | "abaikan"> {
+  if (bacaJson<ExtractResult>(deps.db, kvEkstrak(g.messageId))) return "tanya";
+  if (!g.mime) return "abaikan"; // bukan JPEG/PNG/WEBP/GIF (mis. stiker/berkas lain)
+  let hasil: ExtractResult;
+  try {
+    hasil = await deps.extractor.extract(readFileSync(g.path), g.mime);
+  } catch (e) {
+    console.error(`handleMessage: gambar ${g.messageId} belum bisa diperiksa, ditanya seperti biasa: ${pesanError(e)}`);
+    return "tanya";
+  }
+  if (hasil.ok) {
+    deps.db.setKv(kvEkstrak(g.messageId), JSON.stringify(hasil));
+    return "tanya";
+  }
+  return hasil.reason === "tidak_terbaca" ? "ulang" : "abaikan";
+}
+
+/** Lepas gambar tanpa nama host yang tidak ditanya: tanpa antrean, tanpa catatan masalah, berkas dihapus. */
+async function lepasTanpaNama(g: Gambar, jenis: "ulang" | "abaikan", deps: HandleDeps): Promise<void> {
+  deps.db.pendingCaption.take(g.messageId);
+  deps.db.setKv(`gambar:${g.messageId}`, "");
+  rmSync(g.path, { force: true });
+  if (jenis === "ulang") await kirim(deps, msgKirimUlang("tidak_terbaca"), g.messageId);
+  else console.log(`handleMessage: gambar ${g.messageId} bukan layar data live, diabaikan`);
 }
 
 async function antrekanDanProses(g: GambarSiap, deps: HandleDeps): Promise<void> {
@@ -213,7 +248,10 @@ async function ekstrakDanSimpan(g: GambarSiap, deps: HandleDeps, diulang: boolea
       simpanAntrean(deps.db, g);
     }
     if (!g.mime) return tolak(g, "ditolak", deps); // bukan JPEG/PNG/WEBP/GIF: tidak pernah dikirim sebagai octet-stream
-    hasil = await deps.extractor.extract(readFileSync(g.path), g.mime);
+    // Gambar yang sudah diperiksa saat menunggu nama host tidak dibaca ulang.
+    const tersimpan = bacaJson<ExtractResult>(deps.db, kvEkstrak(g.messageId));
+    if (tersimpan) deps.db.setKv(kvEkstrak(g.messageId), "");
+    hasil = tersimpan ?? (await deps.extractor.extract(readFileSync(g.path), g.mime));
   } catch (e) {
     if (diulang && !adaBerkas(g) && deps.now().getTime() - Date.parse(g.enqueuedAt) >= BUANG_SETELAH_MS) return buang(g, e, deps);
     console.error(`handleMessage: gambar ${g.messageId} belum bisa diekstraksi, menunggu proses ulang: ${pesanError(e)}`);
@@ -271,6 +309,8 @@ async function bukanLayarAkhir(g: GambarSiap, readings: PlatformReading[], deps:
     return simpanLaporan(siap, readings, deps);
   }
   deps.db.pendingExtract.done(g.messageId);
+  // Sudah terbaca sebagai layar live: simpan bacaannya supaya tidak dibaca ulang saat ditanya/dijawab.
+  deps.db.setKv(kvEkstrak(g.messageId), JSON.stringify({ ok: true, readings } satisfies ExtractResult));
   await tanyaSiapa(biasa, deps);
 }
 

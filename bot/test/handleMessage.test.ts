@@ -158,15 +158,15 @@ describe("handleMessage: gambar", () => {
     expect(existsSync(path)).toBe(true);
   });
 
-  it("(b) foto tanpa caption → msgSiapa; balasan Vanna → laporan atas nama Vanna", async () => {
+  it("(b) foto tanpa caption berisi layar live → msgSiapa; balasan Vanna → laporan atas nama Vanna tanpa dibaca ulang", async () => {
     const t = setup();
+    t.hasil.push(ok(shopee(1_317_034)));
     const m = img("", jam("10:00"));
     await handleMessage(m, t.deps);
     expect(t.sent).toEqual([expect.objectContaining({ text: msgSiapa(), replyTo: m.id })]);
-    expect(t.extractor.calls).toBe(0);
+    expect(t.extractor.calls).toBe(1); // diperiksa dulu: hanya layar data live yang ditanya
     expect(t.db.reports("2026-11")).toEqual([]);
 
-    t.hasil.push(ok(shopee(1_317_034)));
     // Balasan WA merujuk id polos pesan bot.
     await handleMessage(txt("Vanna", jam("10:03"), { replyToId: "3EB0BOT1" }), t.deps);
     const reps = t.db.reports("2026-11");
@@ -184,17 +184,69 @@ describe("handleMessage: gambar", () => {
 
   it("balasan ke msgSiapa yang tidak menyebut host dikenal → ditanya lagi, lalu bisa dijawab", async () => {
     const t = setup();
+    t.hasil.push(ok(tiktok(578_000)));
     const m = img("Brando Vanna", jam("10:00"));
     await handleMessage(m, t.deps);
     expect(t.sent.map((s) => s.text)).toEqual([msgSiapa()]);
 
     await handleMessage(txt("yang tadi", jam("10:01"), { replyToId: t.sent[0]!.id }), t.deps);
     expect(t.sent.map((s) => s.text)).toEqual([msgSiapa(), msgSiapa()]);
-    expect(t.extractor.calls).toBe(0);
 
-    t.hasil.push(ok(tiktok(578_000)));
     await handleMessage(txt("brando mati", jam("10:02"), { replyToId: t.sent[1]!.id }), t.deps);
     expect(t.db.reports("2026-11")).toEqual([expect.objectContaining({ messageId: m.id, host: "Brando", isMati: true })]);
+    expect(t.extractor.calls).toBe(1);
+  });
+
+  it.each([
+    ["tanpa caption", ""],
+    ["caption bukan nama host", "stok parfum baru masuk"],
+  ])("foto %s yang BUKAN layar data live → diabaikan diam-diam (tanpa pertanyaan, antrean, catatan masalah)", async (_n, caption) => {
+    const t = setup();
+    t.hasil.push({ ok: false, reason: "bukan_layar_live" });
+    const m = img(caption, jam("10:00"));
+    await handleMessage(m, t.deps);
+    expect(t.sent).toEqual([]);
+    expect(t.db.pendingCaption.all()).toEqual([]);
+    expect(t.db.pendingExtract.all()).toEqual([]);
+    expect(t.db.problemCounts("2026-11")).toEqual({});
+    expect(existsSync(t.bukti(m))).toBe(false);
+    expect(t.ops()).toEqual([]);
+    // Tidak ditanya ulang oleh proses ulang terjadwal.
+    t.maju(10);
+    await retryPending(t.deps);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("foto tanpa nama host yang ditolak model (mis. foto orang) → diabaikan diam-diam", async () => {
+    const t = setup();
+    t.hasil.push({ ok: false, reason: "ditolak" });
+    await handleMessage(img("", jam("10:00")), t.deps);
+    expect(t.sent).toEqual([]);
+    expect(t.db.pendingCaption.all()).toEqual([]);
+  });
+
+  it("foto tanpa nama host: layar live tapi angka tidak terbaca → minta kirim ulang, tidak ditanya siapa", async () => {
+    const t = setup();
+    t.hasil.push({ ok: false, reason: "tidak_terbaca" });
+    const m = img("", jam("10:00"));
+    await handleMessage(m, t.deps);
+    expect(t.sent).toEqual([expect.objectContaining({ text: msgKirimUlang("tidak_terbaca"), replyTo: m.id })]);
+    expect(t.db.pendingCaption.all()).toEqual([]);
+    expect(t.db.problemCounts("2026-11")).toEqual({});
+  });
+
+  it("foto tanpa nama host dan pemeriksaan gagal (layanan baca sedang gangguan) → tetap ditanya, laporan tidak hilang", async () => {
+    const t = setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    t.hasil.push(new Error("529 overloaded"));
+    const m = img("", jam("10:00"));
+    await handleMessage(m, t.deps);
+    expect(t.sent).toEqual([expect.objectContaining({ text: msgSiapa(), replyTo: m.id })]);
+
+    t.hasil.push(ok(shopee(1_317_034)));
+    await handleMessage(txt("Vanna", jam("10:03"), { replyToId: t.sent[0]!.id }), t.deps);
+    expect(t.db.reports("2026-11")).toEqual([expect.objectContaining({ messageId: m.id, host: "Vanna" })]);
+    expect(t.extractor.calls).toBe(2);
   });
 
   it("(c) extractor bukan_layar_live → msgKirimUlang, tidak ada laporan atau antrean", async () => {
