@@ -9,7 +9,11 @@ Kirim ke grup, **dua gambar** dari layar data live:
 1. screenshot **TikTok**
 2. screenshot **Shopee**
 
-Tulis **nama Anda** di caption tiap gambar, contoh: `Brando`. Cukup nama saja.
+Tulis **nama Anda** di caption, contoh: `Brando`. Boleh juga kalimat biasa asal ada nama Anda, mis. `sesi 2 linda shif pagi`.
+
+Kedua gambar boleh dikirim **sekaligus** (pilih 2 foto, kirim bersama). Cukup **satu caption** di salah satu foto: foto lain yang terkirim bersamaan otomatis tercatat atas nama yang sama.
+
+Foto lain di grup (produk, stok, obrolan) tidak dibalas bot.
 
 Bot membalas tanda terima seperti ini:
 
