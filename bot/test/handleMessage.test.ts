@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleMessage, retryPending, type HandleDeps } from "../src/app/handleMessage.js";
+import { handleMessage, retryPending, tanyaTertunda, type HandleDeps } from "../src/app/handleMessage.js";
 import { buildLedger } from "../src/domain/ledger.js";
 import {
   msgAckAtribusi, msgAckKoreksi, msgAckPerintah, msgDiproses, msgFormatKoreksi, msgGambarHilang, msgKirimUlang, msgKoreksiTanpaPlatform,
@@ -163,6 +163,8 @@ describe("handleMessage: gambar", () => {
     t.hasil.push(ok(shopee(1_317_034)));
     const m = img("", jam("10:00"));
     await handleMessage(m, t.deps);
+    t.maju(2); // pertanyaan ditunda 90 detik (menunggu foto album lain)
+    await tanyaTertunda(t.deps);
     expect(t.sent).toEqual([expect.objectContaining({ text: msgSiapa(), replyTo: m.id })]);
     expect(t.extractor.calls).toBe(1); // diperiksa dulu: hanya layar data live yang ditanya
     expect(t.db.reports("2026-11")).toEqual([]);
@@ -187,6 +189,8 @@ describe("handleMessage: gambar", () => {
     t.hasil.push(ok(tiktok(578_000)));
     const m = img("Brando Vanna", jam("10:00"));
     await handleMessage(m, t.deps);
+    t.maju(2);
+    await tanyaTertunda(t.deps);
     expect(t.sent.map((s) => s.text)).toEqual([msgSiapa()]);
 
     await handleMessage(txt("yang tadi", jam("10:01"), { replyToId: t.sent[0]!.id }), t.deps);
@@ -241,6 +245,8 @@ describe("handleMessage: gambar", () => {
     t.hasil.push(new Error("529 overloaded"));
     const m = img("", jam("10:00"));
     await handleMessage(m, t.deps);
+    t.maju(2);
+    await tanyaTertunda(t.deps);
     expect(t.sent).toEqual([expect.objectContaining({ text: msgSiapa(), replyTo: m.id })]);
 
     t.hasil.push(ok(shopee(1_317_034)));
@@ -379,6 +385,8 @@ describe("handleMessage: gambar", () => {
 
     // Permintaan riwayat sudah terjawab: foto balasan berikutnya diproses sebagai laporan biasa (caption kosong).
     await handleMessage(img("", jam("12:30"), { replyToId: t.sent[2]!.id }), t.deps);
+    t.maju(155); // sesudah 12:31:30
+    await tanyaTertunda(t.deps);
     expect(t.terakhir().text).toBe(msgSiapa());
   });
 });
@@ -593,6 +601,8 @@ describe("handleMessage: riwayat (fix round 1)", () => {
     t.hasil.push(ok(shopee(450_000)));
     const probe = img("", jam("12:30"), { replyToId: t.minta.id });
     await handleMessage(probe, t.deps);
+    t.maju(155);
+    await tanyaTertunda(t.deps);
     expect(t.db.reports("2026-11").some((x) => x.messageId === probe.id)).toBe(false);
     expect(t.terakhir()).toMatchObject({ text: msgSiapa(), replyTo: probe.id });
     expect(t.db.pendingExtract.all()).toEqual([]);
@@ -700,6 +710,8 @@ describe("handleMessage: ketahanan (fix round 1)", () => {
 
     const tanpaNama = img("", jam("10:05"));
     await expect(handleMessage(tanpaNama, t.deps)).resolves.toBeUndefined();
+    t.maju(7);
+    await expect(tanyaTertunda(t.deps)).resolves.toBeUndefined();
     expect(log.mock.calls.some((c) => String(c[0]).includes(`${tanpaNama.id} tetap menunggu nama host`))).toBe(true);
     expect(t.db.getKv(`gambar:${tanpaNama.id}`)).not.toBeNull();
     expect(existsSync(t.bukti(tanpaNama))).toBe(true);
@@ -934,6 +946,8 @@ describe("handleMessage: fix wave (I4 atribusi ulang, M5 jawaban ke gambar)", ()
     const t = setup();
     const m = img("", jam("10:00"));
     await handleMessage(m, t.deps);
+    t.maju(2);
+    await tanyaTertunda(t.deps);
     expect(t.sent.map((x) => x.text)).toEqual([msgSiapa()]);
 
     // Balasan tanpa nama host ke gambar: diabaikan (tidak ditanya ulang).
@@ -948,5 +962,96 @@ describe("handleMessage: fix wave (I4 atribusi ulang, M5 jawaban ke gambar)", ()
     await handleMessage(txt("koreksi shopee 1.350.000", jam("10:05"), { replyToId: m.id }), t.deps);
     expect(t.terakhir().text).toBe(msgAckKoreksi("shopee"));
     expect(t.ops().filter((o) => o.type === "appendKoreksi")).toHaveLength(1);
+  });
+});
+
+describe("handleMessage: album (beberapa foto dikirim bersamaan, caption hanya di satu foto)", () => {
+  const CAPTION_ALBUM = "sesi 2 linda shif pagi\nshoppe : 2.413.068\ntiktok : 513.000";
+
+  it("caption di foto pertama: foto berikutnya dari pengirim sama (≤90 detik) ikut host itu, tanpa pertanyaan", async () => {
+    const t = setup();
+    t.hasil.push(ok(shopee(2_413_068)), ok(tiktok(513_000)));
+    const a = img(CAPTION_ALBUM, jam("17:22"));
+    const b = img("", jam("17:22", 5));
+    await handleMessage(a, t.deps);
+    await handleMessage(b, t.deps);
+    expect(t.db.reports("2026-11").map((r) => [r.messageId, r.host, r.reading.platform])).toEqual([
+      [a.id, "Linda", "shopee"], [b.id, "Linda", "tiktok"],
+    ]);
+    expect(t.sent.some((s) => s.text === msgSiapa())).toBe(false);
+    expect(t.db.pendingCaption.all()).toEqual([]);
+    expect(t.db.problemCounts("2026-11")).toEqual({});
+  });
+
+  it("caption di foto kedua: foto pertama tidak ditanya; setelah foto bercaption masuk keduanya tercatat, tanpa dibaca ulang", async () => {
+    const t = setup();
+    t.hasil.push(ok(tiktok(513_000)), ok(shopee(2_413_068)));
+    const a = img("", jam("10:00"));
+    const b = img(CAPTION_ALBUM, jam("10:00", 3));
+    await handleMessage(a, t.deps);
+    expect(t.sent).toEqual([]); // ditunda: menunggu foto lain di album yang sama
+    await handleMessage(b, t.deps);
+    expect(t.db.reports("2026-11").map((r) => [r.messageId, r.host]).sort()).toEqual([[a.id, "Linda"], [b.id, "Linda"]].sort());
+    expect(t.extractor.calls).toBe(2);
+    expect(t.db.pendingCaption.all()).toEqual([]);
+    t.maju(10);
+    await tanyaTertunda(t.deps);
+    await retryPending(t.deps);
+    expect(t.sent.some((s) => s.text === msgSiapa())).toBe(false);
+    expect(t.db.problemCounts("2026-11")).toEqual({});
+  });
+
+  it("foto tanpa caption sendirian: ditanya setelah 90 detik (bukan langsung), sekali saja, lalu bisa dijawab", async () => {
+    const t = setup();
+    t.hasil.push(ok(shopee(1_317_034)));
+    const m = img("", jam("10:00"));
+    await handleMessage(m, t.deps);
+    expect(t.sent).toEqual([]);
+    t.maju(1);
+    await tanyaTertunda(t.deps);
+    expect(t.sent).toEqual([]);
+    t.maju(1);
+    await tanyaTertunda(t.deps);
+    expect(t.sent).toEqual([expect.objectContaining({ text: msgSiapa(), replyTo: m.id })]);
+    await tanyaTertunda(t.deps);
+    expect(t.sent).toHaveLength(1);
+    await handleMessage(txt("Vanna", jam("10:03"), { replyToId: t.sent[0]!.id }), t.deps);
+    expect(t.db.reports("2026-11")).toEqual([expect.objectContaining({ messageId: m.id, host: "Vanna" })]);
+    expect(t.db.problemCounts("2026-11")).toEqual({ Vanna: 1 });
+  });
+
+  it("pengirim lain atau lewat 90 detik: tidak digabung, tetap ditanya", async () => {
+    const t = setup();
+    t.hasil.push(ok(shopee(1_000_000)), ok(tiktok(500_000)), ok(tiktok(600_000)));
+    await handleMessage(img("Brando", jam("10:00")), t.deps);
+    const lain = img("", jam("10:00", 10), { from: WA.Vanna });
+    const telat = img("", jam("10:03"));
+    await handleMessage(lain, t.deps);
+    await handleMessage(telat, t.deps);
+    t.maju(5);
+    await tanyaTertunda(t.deps);
+    const tanya = t.sent.filter((s) => s.text === msgSiapa()).map((s) => s.replyTo).sort();
+    expect(tanya).toEqual([lain.id, telat.id].sort());
+    expect(t.db.reports("2026-11")).toHaveLength(1);
+  });
+
+  it("foto lain di album yang bukan layar live (mis. foto produk) → diabaikan diam-diam, bukan minta kirim ulang", async () => {
+    const t = setup();
+    t.hasil.push(ok(shopee(1_000_000)), { ok: false, reason: "bukan_layar_live" });
+    await handleMessage(img("Brando", jam("10:00")), t.deps);
+    const produk = img("", jam("10:00", 4));
+    await handleMessage(produk, t.deps);
+    expect(t.sent).toHaveLength(1); // hanya tanda terima foto Brando
+    expect(t.sent[0]!.text).toContain("Brando");
+    expect(t.db.pendingExtract.all()).toEqual([]);
+    expect(existsSync(t.bukti(produk))).toBe(false);
+  });
+
+  it("album bercaption 'mati': foto pendamping juga layar akhir", async () => {
+    const t = setup();
+    t.hasil.push(ok(shopee(1_000_000)), ok(tiktok(500_000)));
+    await handleMessage(img("Linda mati", jam("22:00")), t.deps);
+    await handleMessage(img("", jam("22:00", 2)), t.deps);
+    expect(t.db.reports("2026-11").every((r) => r.host === "Linda" && r.isMati)).toBe(true);
   });
 });

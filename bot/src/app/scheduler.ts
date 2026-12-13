@@ -12,7 +12,7 @@ import type { GangguanRow, Invalid, SheetOp, SheetsGateway } from "../infra/shee
 import type { Incoming, WahaClient } from "../infra/waha.js";
 import { unduhSegera } from "./bukti.js";
 import {
-  barisGangguan, gambarTertunda, handleMessage, KV_GANGGUAN_AKTIF, kvIzin, retryPending, type GangguanAktif, type HandleDeps,
+  barisGangguan, gambarTertunda, handleMessage, KV_GANGGUAN_AKTIF, kvIzin, retryPending, tanyaTertunda, type GangguanAktif, type HandleDeps,
   type UploadBuktiOp,
 } from "./handleMessage.js";
 import {
@@ -411,6 +411,15 @@ export async function tiapMenit(rt: Runtime): Promise<void> {
   if (!rt.input) await jalankanRefresh(rt);
   if (rt.perluCatchUp && rt.input && !rt.catchUpJalan) await catchUp(rt);
   if (rt.perluCatchUp || rt.catchUpJalan) return;
+  // Pertanyaan "siapa" yang ditunda (menunggu foto album bercaption); di antrean pesan supaya tidak balapan.
+  try {
+    await rt.pesan(async () => {
+      const deps = handleDeps(rt);
+      if (deps) await tanyaTertunda(deps);
+    });
+  } catch (e) {
+    console.error(`penjadwal: pertanyaan tertunda gagal: ${pesanError(e)}`);
+  }
   const kerja: Array<[string, (rt: Runtime) => Promise<void>]> = [
     ["tutup gangguan hari lalu", tutupGangguanLama], ["pagi", pagi], ["akhir shift", akhirShift], ["rekap", rekap],
     ["pesan owner tertunda", kirimOwnerTertunda],

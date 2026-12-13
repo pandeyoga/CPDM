@@ -837,3 +837,17 @@ describe("fix 7: gangguan dari tanggal sebelumnya", () => {
     expect(kirim.filter((k) => k.chatId === GROUP)).toEqual([]);
   });
 });
+
+describe("pertanyaan 'siapa' yang ditunda (album)", () => {
+  it("foto tanpa caption: tiapMenit mengajukan pertanyaan setelah jeda album, bukan saat foto diterima", async () => {
+    const s = setup();
+    jam(J("2026-11-20", "10:00"));
+    await jalankanRefresh(s.rt);
+    s.ex.hasil.push(ok(bacaan("shopee", 900_000)));
+    await terima(s.rt, gambar("A", "", J("2026-11-20", "10:00")));
+    expect(s.w.sent).toEqual([]);
+    const kirim = await menit(s, "2026-11-20", "10:01", "10:03");
+    const tanya = kirim.filter((k) => k.text === "Ini laporan siapa?");
+    expect(tanya.map((k) => k.hm)).toEqual(["10:02"]);
+  });
+});

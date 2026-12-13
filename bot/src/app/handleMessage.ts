@@ -53,6 +53,15 @@ const PROSES_ULANG_SETELAH_MS = 5 * 60_000;
 /** Gambar tertunda tanpa berkas lokal yang masih gagal diunduh setelah selama ini dibuang (URL media WAHA kedaluwarsa). */
 const BUANG_SETELAH_MS = 24 * 3600_000;
 
+/**
+ * Beberapa foto dikirim sekaligus (album WhatsApp) tiba sebagai pesan terpisah dan biasanya hanya satu yang
+ * membawa caption. Foto dari pengirim yang sama dalam jarak ini dianggap satu kiriman (nama host yang sama).
+ */
+export const JEDA_ALBUM_MS = 90_000;
+/** Caption host terakhir per pengirim (JSON {host, isMati, ts}), untuk foto album tanpa caption. */
+const kvAlbum = (pengirim: string): string => `album:${pengirim}`;
+interface Album { host: string; isMati: boolean; ts: string }
+
 /** Gambar yang sedang ditangani (ekstraksi atau pertanyaan siapa) di proses ini; retryPending tidak mengambilnya dobel. */
 const sedangDiproses = new Set<string>();
 
@@ -69,6 +78,12 @@ interface Gambar {
   enqueuedAt: string;
   /** Hanya untuk gambar menunggu nama host: false sampai pertanyaan "siapa" terkirim dan id-nya terlacak. */
   ditanya?: boolean;
+  /** Pengirim (id peserta grup); foto satu album dikenali dari pengirim yang sama dan jarak waktu ≤ JEDA_ALBUM_MS. */
+  pengirim?: string;
+  /** Pertanyaan "siapa" ditunda sampai saat ini (ISO), menunggu foto lain di album yang membawa nama host. */
+  tanyaSetelah?: string;
+  /** Host diambil dari caption foto lain di album yang sama (bukan caption foto ini). */
+  dariAlbum?: boolean;
   /** Calon layar akhir dari riwayat live: waktu efektif, platform yang diminta, dan kunci kv permintaannya. */
   effectiveAt?: string; platform?: Platform; riwayatKey?: string;
 }
@@ -132,7 +147,7 @@ async function terimaGambar(m: Incoming, deps: HandleDeps): Promise<void> {
   const berkas = cariBukti(deps.dataDir, m.id);
   const g: Gambar = {
     messageId: m.id, receivedAt: m.ts.toISOString(), caption: m.text, mediaUrl: m.mediaUrl, mimeMedia: m.mime,
-    path: berkas?.path ?? "", mime: berkas?.mime ?? "", enqueuedAt: deps.now().toISOString(),
+    path: berkas?.path ?? "", mime: berkas?.mime ?? "", enqueuedAt: deps.now().toISOString(), pengirim: m.from,
   };
   const cocok = matchCaption(m.text, namaHost(deps.settings));
 
@@ -143,8 +158,60 @@ async function terimaGambar(m: Incoming, deps: HandleDeps): Promise<void> {
     const effectiveAt = waktuLayarAkhir(riwayat).toISOString();
     return antrekanDanProses({ ...g, host: riwayat.host, isMati: true, platform: riwayat.platform, riwayatKey, effectiveAt }, deps);
   }
-  if ("host" in cocok) return antrekanDanProses({ ...g, host: cocok.host, isMati: cocok.isMati }, deps);
+  if ("host" in cocok) {
+    const album: Album = { host: cocok.host, isMati: cocok.isMati, ts: g.receivedAt };
+    deps.db.setKv(kvAlbum(m.from), JSON.stringify(album));
+    await antrekanDanProses({ ...g, host: cocok.host, isMati: cocok.isMati }, deps);
+    return gabungAlbum(m.from, album, deps);
+  }
+  const album = albumUntuk(deps.db, g);
+  if (album) return antrekanDanProses(dariAlbum(g, album, deps), deps);
   await eksklusif(g.messageId, () => tanyaSiapa(g, deps));
+}
+
+/** Caption host dari foto lain di album yang sama (pengirim sama, jarak ≤ JEDA_ALBUM_MS), atau null. */
+function albumUntuk(db: Db, g: Gambar): Album | null {
+  if (!g.pengirim) return null;
+  const a = bacaJson<Album>(db, kvAlbum(g.pengirim));
+  return a && Math.abs(Date.parse(a.ts) - Date.parse(g.receivedAt)) <= JEDA_ALBUM_MS ? a : null;
+}
+
+function dariAlbum(g: Gambar, a: Album, deps: HandleDeps): GambarSiap {
+  const isMati = a.isMati || /(^|[^\p{L}\p{N}])mati($|[^\p{L}\p{N}])/iu.test(g.caption);
+  return { ...g, host: a.host, isMati, dariAlbum: true, enqueuedAt: deps.now().toISOString() };
+}
+
+/** Foto tanpa caption yang tiba lebih dulu dari foto bercaption di album yang sama: selesaikan dengan host itu. */
+async function gabungAlbum(pengirim: string, a: Album, deps: HandleDeps): Promise<void> {
+  for (const p of deps.db.pendingCaption.all()) {
+    const g = bacaJson<Gambar & { host?: string }>(deps.db, `gambar:${p.msgId}`);
+    if (!g || g.host !== undefined || g.pengirim !== pengirim || sedangDiproses.has(g.messageId)) continue;
+    if (albumUntuk(deps.db, g)) await eksklusif(g.messageId, () => selesaikanDariAlbum(g, a, deps));
+  }
+}
+
+async function selesaikanDariAlbum(g: Gambar, a: Album, deps: HandleDeps): Promise<void> {
+  const siap = dariAlbum(g, a, deps);
+  simpanAntrean(deps.db, siap); // antre dulu, baru lepas dari pendingCaption
+  deps.db.pendingCaption.take(g.messageId);
+  await ekstrakDanSimpan(siap, deps, false);
+}
+
+/**
+ * Tiap menit (penjadwal): ajukan pertanyaan "siapa" yang ditunda, kecuali foto album bercaption sudah masuk
+ * (maka diselesaikan dengan host itu).
+ */
+export async function tanyaTertunda(deps: HandleDeps): Promise<void> {
+  const sekarang = deps.now().getTime();
+  for (const p of deps.db.pendingCaption.all()) {
+    const g = bacaJson<Gambar & { host?: string }>(deps.db, `gambar:${p.msgId}`);
+    if (!g || g.host !== undefined || g.ditanya !== false || !g.tanyaSetelah || Date.parse(g.tanyaSetelah) > sekarang) continue;
+    await eksklusif(g.messageId, async () => {
+      const a = albumUntuk(deps.db, g);
+      if (a) return selesaikanDariAlbum(g, a, deps);
+      await tanyaSekarang(g, deps);
+    });
+  }
 }
 
 /**
@@ -181,6 +248,20 @@ async function tanyaSiapa(g: Gambar, deps: HandleDeps): Promise<void> {
   }
   const jenis = adaBerkas(g) ? await pilahTanpaNama(g, deps) : "tanya";
   if (jenis !== "tanya") return lepasTanpaNama(g, jenis, deps);
+  const album = albumUntuk(db, g);
+  if (album) return selesaikanDariAlbum(g, album, deps);
+  // Tunda pertanyaan sebentar: foto lain di album yang sama (dengan nama host) mungkin baru menyusul.
+  const tanyaSetelah = new Date(Date.parse(g.receivedAt) + JEDA_ALBUM_MS);
+  if (deps.now() < tanyaSetelah) {
+    simpanKonteks(db, { ...g, tanyaSetelah: tanyaSetelah.toISOString() });
+    return;
+  }
+  await tanyaSekarang(g, deps);
+}
+
+/** Ajukan "Ini laporan siapa?" (catat masalah caption); ditanya=true hanya bila pertanyaan terkirim dan terlacak. */
+async function tanyaSekarang(g: Gambar, deps: HandleDeps): Promise<void> {
+  const { db } = deps;
   lacak(db, "siapa", g.messageId, g.messageId); // balasan nama host ke gambarnya sendiri juga menjawab
   db.logProblem(g.messageId, null, toJakartaDate(new Date(g.receivedAt)), "caption");
   const id = await kirim(deps, msgSiapa(), g.messageId);
@@ -286,6 +367,11 @@ async function buang(g: GambarSiap, e: unknown, deps: HandleDeps): Promise<void>
 async function tolak(g: GambarSiap, reason: Parameters<typeof msgKirimUlang>[0], deps: HandleDeps): Promise<void> {
   rmSync(g.path, { force: true });
   deps.db.pendingExtract.done(g.messageId);
+  // Foto pendamping di album (tanpa caption sendiri) yang bukan layar live, mis. foto produk: abaikan diam-diam.
+  if (g.dariAlbum && reason !== "tidak_terbaca") {
+    console.log(`handleMessage: gambar album ${g.messageId} bukan layar data live, diabaikan`);
+    return;
+  }
   await kirim(deps, msgKirimUlang(reason), g.messageId);
 }
 
